@@ -1,0 +1,20 @@
+# The LinuxPBX privileged agent — executes root-only jobs (updates, rollback,
+# TLS renewal) requested by the unprivileged web app. See agent/linuxpbxd.
+[Unit]
+Description=LinuxPBX privileged agent (linuxpbxd)
+After=network-online.target linuxpbx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/linuxpbxd
+Restart=on-failure
+RestartSec=5
+# Runs as root by necessity, but with the kernel's help kept narrow:
+NoNewPrivileges=false
+ProtectHome=true
+ProtectSystem=full
+ReadWritePaths=/opt/linuxpbx /var/lib/linuxpbx /var/backups/linuxpbx /var/log/linuxpbx /run
+
+[Install]
+WantedBy=multi-user.target

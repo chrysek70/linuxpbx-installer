@@ -1,0 +1,86 @@
+# LinuxPBX — Docker Compose v2 deployment (docs/product/06 §7)
+#
+#   Upgrade:  docker compose pull && docker compose up -d
+#   The app entrypoint runs the same backup -> migrate -> health-check
+#   sequence as a native update before serving traffic.
+#
+# Four services on purpose: nginx lives inside the app image to keep the
+# stack small. Terminating TLS elsewhere? See the documented nginx variant.
+
+services:
+  linuxpbx:                       # app: php-fpm + nginx + workers + agent (s6-supervised)
+    image: ghcr.io/linuxpbx/linuxpbx:${LINUXPBX_IMAGE_TAG:-stable}
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      engine:
+        condition: service_started
+    env_file: .env
+    environment:
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: ${POSTGRES_DB:-linuxpbx}
+      DB_USERNAME: ${POSTGRES_USER:-linuxpbx}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      REDIS_HOST: redis
+      QUEUE_CONNECTION: redis
+      LINUXPBX_DEPLOYMENT: docker
+      FREESWITCH_ESL_HOST: 127.0.0.1
+      FREESWITCH_ESL_PASSWORD: ${FREESWITCH_ESL_PASSWORD:?set FREESWITCH_ESL_PASSWORD in .env}
+    volumes:
+      - linuxpbx-data:/var/lib/linuxpbx
+      - recordings:/var/lib/linuxpbx/recordings
+      - backups:/var/backups/linuxpbx
+      - logs:/var/log/linuxpbx
+    ports:
+      - "80:80"
+      - "443:443"
+    healthcheck:
+      test: ["CMD", "linuxpbx-ctl", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  engine:                         # telephony engine (FreeSWITCH inside; image stays product-branded)
+    image: ghcr.io/linuxpbx/linuxpbx-engine:${LINUXPBX_IMAGE_TAG:-stable}
+    restart: unless-stopped
+    network_mode: host            # SIP/RTP + NAT reality — documented tradeoff (§7)
+    environment:
+      FREESWITCH_ESL_PASSWORD: ${FREESWITCH_ESL_PASSWORD:?set FREESWITCH_ESL_PASSWORD in .env}
+    volumes:
+      - linuxpbx-data:/var/lib/linuxpbx
+      - recordings:/var/lib/linuxpbx/recordings
+
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-linuxpbx}
+      POSTGRES_USER: ${POSTGRES_USER:-linuxpbx}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-linuxpbx}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    volumes:
+      - redis-data:/data
+
+volumes:
+  linuxpbx-data:
+  postgres-data:
+  redis-data:
+  recordings:
+  backups:
+  logs:

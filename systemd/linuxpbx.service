@@ -1,0 +1,20 @@
+# The LinuxPBX application (php-fpm + queue workers behind nginx). Unprivileged.
+[Unit]
+Description=LinuxPBX application
+After=network-online.target postgresql.service redis-server.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+User=linuxpbx
+Group=linuxpbx
+WorkingDirectory=/opt/linuxpbx/current
+ExecStart=/opt/linuxpbx/current/bin/serve
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/linuxpbx /var/log/linuxpbx
+
+[Install]
+WantedBy=multi-user.target

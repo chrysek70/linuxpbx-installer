@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+#
+# linuxpbx-ctl — the privileged operations CLI (docs/product/05 §4–6).
+# Installed by the linuxpbx-agent package; invoked by the admin, by the thin
+# installer wrappers, and by the agent daemon (linuxpbxd). The web app never
+# calls this directly — it has no privilege to (01-PRODUCT §4).
+#
+# Release layout (Capistrano-style) makes rollback a symlink flip:
+#   /opt/linuxpbx/releases/<version>/    ... unpacked app code
+#   /opt/linuxpbx/current -> releases/<version>
+#   /opt/linuxpbx/shared/                ... .env, storage/, recordings
+#
+set -euo pipefail
+
+INSTALL_DIR="${LINUXPBX_INSTALL_DIR:-/opt/linuxpbx}"
+DATA_DIR="${LINUXPBX_DATA_DIR:-/var/lib/linuxpbx}"
+BACKUP_DIR="${LINUXPBX_BACKUP_DIR:-/var/backups/linuxpbx}"
+UPDATE_BASE="${LINUXPBX_UPDATE_URL:-https://updates.linuxpbx.com}"
+RELEASES_DIR="${INSTALL_DIR}/releases"
+CURRENT="${INSTALL_DIR}/current"
+SHARED="${INSTALL_DIR}/shared"
+LOCK="/run/linuxpbx-update.lock"
+KEEP_RELEASES=3
+
+log()  { printf '[linuxpbx-ctl] %s\n' "$*"; }
+err()  { printf '[linuxpbx-ctl] ERROR: %s\n' "$*" >&2; }
+die()  { err "$*"; exit 1; }
+
+# Run the app's artisan as the service user with the production env.
+artisan() {
+  local php_bin=php
+  if [[ -x "${CURRENT}/artisan" ]]; then
+    if id linuxpbx >/dev/null 2>&1 && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      runuser -u linuxpbx -- "${php_bin}" "${CURRENT}/artisan" "$@"
+    else
+      "${php_bin}" "${CURRENT}/artisan" "$@"
+    fi
+  else
+    # Fallback for dev/Docker where the app is not under /opt/linuxpbx.
+    "${php_bin}" "${LINUXPBX_APP_DIR:-.}/artisan" "$@"
+  fi
+}
+
+cmd_healthcheck() { artisan linuxpbx:health "$@"; }
+cmd_status()      { artisan linuxpbx:license:status; echo; artisan linuxpbx:update:check; }
+cmd_backup()      { artisan linuxpbx:backup:create "$@"; }
+cmd_restore()     { artisan linuxpbx:backup:restore "$@"; }
+
+current_version() { artisan --version 2>/dev/null | awk '{print $NF}'; }
+
+# ------------------------------------------------------------------- update
+cmd_update() {
+  local version="${1:-}"
+  [[ -n "${version}" ]] || die "usage: linuxpbx-ctl update <version>"
+  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "update must run as root (sudo)."
+
+  # Single-flight: never two updates at once.
+  exec 9>"${LOCK}"
+  flock -n 9 || die "another update is already in progress."
+
+  # 1. preflight
+  log "Preflight checks…"
+  cmd_healthcheck >/dev/null || die "refusing to update from an unhealthy state — fix health first."
+  local free_mb; free_mb="$(df -Pm "${INSTALL_DIR}" | awk 'NR==2{print $4}')"
+  (( free_mb > 2048 )) || die "need >2 GB free in ${INSTALL_DIR} (have ${free_mb} MB)."
+
+  # 2. resolve + verify the release against the SIGNED manifest (the app
+  #    verifies the Ed25519 signature; ctl trusts only what it returns).
+  log "Resolving release ${version} from the signed manifest…"
+  local resolved artifact_url sha_expected
+  resolved="$(artisan linuxpbx:update:resolve "${version}" --json 2>/dev/null)" \
+    || die "release ${version} is not offered on this channel, or its manifest failed signature verification."
+  artifact_url="$(printf '%s' "${resolved}" | sed -n 's/.*"artifact_url":[[:space:]]*"\([^"]*\)".*/\1/p')"
+  sha_expected="$(printf '%s' "${resolved}" | sed -n 's/.*"sha256":[[:space:]]*"\([^"]*\)".*/\1/p')"
+  [[ -n "${artifact_url}" && -n "${sha_expected}" ]] || die "could not resolve artifact URL / checksum."
+
+  local work; work="$(mktemp -d)"; trap 'rm -rf "${work}"' EXIT
+  log "Downloading ${artifact_url}"
+  curl -fsSL "${artifact_url}" -o "${work}/app.tar.gz" || die "download failed."
+
+  log "Verifying checksum"
+  local sha_actual; sha_actual="$(sha256sum "${work}/app.tar.gz" | awk '{print $1}')"
+  [[ "${sha_actual}" == "${sha_expected}" ]] || die "checksum mismatch — refusing (expected ${sha_expected}, got ${sha_actual})."
+
+  # 3. BACKUP first — a failed backup ABORTS (same refusal rule as engine deploys).
+  local prev; prev="$(basename "$(readlink -f "${CURRENT}" 2>/dev/null || echo none)")"
+  local snap="${BACKUP_DIR}/pre-${version}"
+  log "Backing up to ${snap} (app + database + config)"
+  install -d -m 0750 "${snap}"
+  artisan linuxpbx:backup:create --path="${snap}" || die "backup failed — aborting update (nothing changed)."
+
+  # 4. maintenance mode (calls keep running; the engine is NOT restarted)
+  log "Entering maintenance mode"
+  artisan down --render=errors::503 --retry=60 || true
+  restore_up() { artisan up || true; }
+
+  # 5. swap: unpack, share state, migrate, warm caches, flip the symlink
+  log "Unpacking release ${version}"
+  install -d "${RELEASES_DIR}/${version}"
+  tar -xzf "${work}/app.tar.gz" -C "${RELEASES_DIR}/${version}" || { restore_up; die "extract failed."; }
+  ln -sfn "${SHARED}/.env" "${RELEASES_DIR}/${version}/.env"
+  rm -rf "${RELEASES_DIR}/${version}/storage"
+  ln -sfn "${SHARED}/storage" "${RELEASES_DIR}/${version}/storage"
+
+  log "Running migrations"
+  ( cd "${RELEASES_DIR}/${version}" && php artisan migrate --force ) \
+    || { restore_up; die "migration failed — current release untouched."; }
+
+  ( cd "${RELEASES_DIR}/${version}" && php artisan config:cache && php artisan route:cache ) || true
+
+  log "Activating release ${version}"
+  ln -sfn "${RELEASES_DIR}/${version}" "${CURRENT}"
+
+  # 6. restart workers/php-fpm, re-check health
+  log "Restarting services"
+  systemctl reload php*-fpm 2>/dev/null || systemctl restart php-fpm 2>/dev/null || true
+  systemctl restart linuxpbx 2>/dev/null || true
+  restore_up
+
+  log "Post-update health check"
+  if cmd_healthcheck >/dev/null; then
+    prune_releases
+    artisan linuxpbx:audit:record "update_applied" "version=${version}" 2>/dev/null || true
+    log "Update to ${version} complete and healthy."
+  else
+    # 7. AUTO-ROLLBACK
+    err "Health check RED after update — rolling back to ${prev}."
+    cmd_rollback "${prev}" "${snap}"
+    die "update ${version} rolled back; previous release ${prev} restored. Failure log kept in ${snap}."
+  fi
+}
+
+# ------------------------------------------------------------------- rollback
+cmd_rollback() {
+  local to="${1:-}" snap="${2:-}"
+  [[ "${EUID:-$(id -u)}" -eq 0 ]] || die "rollback must run as root (sudo)."
+  if [[ -z "${to}" ]]; then
+    # Default: the most recent release that is not the current one.
+    to="$(ls -1t "${RELEASES_DIR}" 2>/dev/null | grep -v "^$(basename "$(readlink -f "${CURRENT}")")$" | head -1)"
+  fi
+  [[ -n "${to}" && -d "${RELEASES_DIR}/${to}" ]] || die "no release '${to}' to roll back to."
+
+  log "Rolling back to ${to}"
+  ln -sfn "${RELEASES_DIR}/${to}" "${CURRENT}"
+
+  # DB restore ONLY if a pre-update dump exists (migrations are the one
+  # irreversible step; the dump is the safety net — 05 §5). Surface the gap.
+  if [[ -n "${snap}" && -f "${snap}/database.sql" ]]; then
+    warn_gap() { log "NOTE: restoring the database from ${snap} — data written after the update is in the dump gap."; }
+    warn_gap
+    artisan linuxpbx:backup:restore "${snap}" --database-only --force || err "DB restore reported errors."
+  fi
+
+  systemctl restart linuxpbx 2>/dev/null || true
+  artisan up || true
+  log "Rollback to ${to} done."
+}
+
+usage() {
+  cat <<'USAGE'
+linuxpbx-ctl — LinuxPBX operations CLI
+
+  linuxpbx-ctl healthcheck [--pretty]   Run the health probe (JSON by default)
+  linuxpbx-ctl update <version>         Update to <version> with backup + auto-rollback
+  linuxpbx-ctl rollback [<version>]     Roll back to a previous release (symlink flip)
+  linuxpbx-ctl backup [--path=DIR]      Create a backup archive
+  linuxpbx-ctl restore <file>           Restore from a backup archive
+  linuxpbx-ctl status                   License + update status
+  linuxpbx-ctl artisan <args...>        Run an app artisan command as the service user
+USAGE
+}
+
+prune_releases() {
+  local n; n="$(ls -1t "${RELEASES_DIR}" 2>/dev/null | wc -l)"
+  (( n > KEEP_RELEASES )) || return 0
+  ls -1t "${RELEASES_DIR}" | tail -n +$((KEEP_RELEASES + 1)) | while read -r old; do
+    [[ "${RELEASES_DIR}/${old}" == "$(readlink -f "${CURRENT}")" ]] && continue
+    log "Pruning old release ${old}"
+    rm -rf "${RELEASES_DIR:?}/${old}"
+  done
+}
+
+case "${1:-}" in
+  healthcheck) shift; cmd_healthcheck "$@" ;;
+  update)      shift; cmd_update "$@" ;;
+  rollback)    shift; cmd_rollback "$@" ;;
+  backup)      shift; cmd_backup "$@" ;;
+  restore)     shift; cmd_restore "$@" ;;
+  status)      shift; cmd_status "$@" ;;
+  artisan)     shift; artisan "$@" ;;
+  ''|-h|--help) usage ;;
+  *) err "unknown command: $1"; usage; exit 1 ;;
+esac

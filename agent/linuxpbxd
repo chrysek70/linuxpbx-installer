@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+#
+# linuxpbxd — the LinuxPBX privileged agent (docs/product/05 §4, 01-PRODUCT §4).
+#
+# WHY IT EXISTS: the web app runs unprivileged and must never be able to
+# rewrite its own code or touch the engine config directly. Anything that
+# needs root — applying an update, flipping a release symlink, restarting
+# services, renewing TLS — is requested by the web app and EXECUTED here.
+#
+# SECURITY (05 §9): the agent's update verb takes a VERSION STRING, never a
+# URL. It constructs update paths itself, so a compromised web app cannot
+# point it at an attacker artifact. Every job is validated against a strict
+# schema before it runs; unknown verbs are dropped.
+#
+# TRANSPORT: the web app drops a job file into the spool dir (writable by the
+# app user, executed by root). This is a filesystem queue on purpose — no
+# network listener on the privileged side. A real deployment may swap the
+# spool for a local Unix socket; the job schema stays identical.
+#
+set -euo pipefail
+
+SPOOL_DIR="${LINUXPBXD_SPOOL:-/var/lib/linuxpbx/agent/jobs}"
+STATE_DIR="${LINUXPBXD_STATE:-/var/lib/linuxpbx/agent/state}"
+CTL="${LINUXPBX_CTL:-/usr/bin/linuxpbx-ctl}"
+POLL_SECONDS="${LINUXPBXD_POLL:-5}"
+
+log() { logger -t linuxpbxd "$*" 2>/dev/null || printf '[linuxpbxd] %s\n' "$*"; }
+
+# A version is exactly N.N.N with an optional pre-release — nothing else is
+# accepted as a job argument, closing the injection surface.
+valid_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; }
+valid_channel() { [[ "$1" == "stable" || "$1" == "beta" ]]; }
+
+write_state() {
+  local job="$1" status="$2" detail="${3:-}"
+  install -d -m 0755 "${STATE_DIR}"
+  printf '{"job":"%s","status":"%s","detail":"%s"}\n' \
+    "${job}" "${status}" "${detail//\"/\'}" > "${STATE_DIR}/${job}.json"
+}
+
+run_job() {
+  local file="$1" job verb arg
+  job="$(basename "${file}" .job)"
+  # Job format: two lines — "verb" then "arg" (kept trivial + auditable).
+  verb="$(sed -n '1p' "${file}" | tr -dc 'a-z_')"
+  arg="$(sed -n '2p' "${file}"  | tr -dc 'A-Za-z0-9.-')"
+
+  log "job ${job}: verb=${verb} arg=${arg}"
+  write_state "${job}" "running" "${verb} ${arg}"
+
+  case "${verb}" in
+    update)
+      valid_version "${arg}" || { write_state "${job}" "rejected" "bad version"; return; }
+      if "${CTL}" update "${arg}"; then write_state "${job}" "done" "updated to ${arg}"
+      else write_state "${job}" "failed" "see journal; auto-rollback attempted"; fi
+      ;;
+    rollback)
+      valid_version "${arg}" || arg=""     # empty = previous release
+      if "${CTL}" rollback "${arg}"; then write_state "${job}" "done" "rolled back"
+      else write_state "${job}" "failed" "rollback error"; fi
+      ;;
+    backup)
+      if "${CTL}" backup; then write_state "${job}" "done" "backup created"
+      else write_state "${job}" "failed" "backup error"; fi
+      ;;
+    set_channel)
+      valid_channel "${arg}" || { write_state "${job}" "rejected" "bad channel"; return; }
+      "${CTL}" artisan linuxpbx:update:channel "${arg}" && write_state "${job}" "done" "channel ${arg}"
+      ;;
+    *)
+      write_state "${job}" "rejected" "unknown verb"
+      ;;
+  esac
+}
+
+main() {
+  install -d -m 0770 "${SPOOL_DIR}" "${STATE_DIR}"
+  log "linuxpbxd started (spool=${SPOOL_DIR}, poll=${POLL_SECONDS}s)"
+  while true; do
+    shopt -s nullglob
+    for job in "${SPOOL_DIR}"/*.job; do
+      # Claim atomically so a job never runs twice.
+      claimed="${job}.running"
+      if mv -n "${job}" "${claimed}" 2>/dev/null; then
+        run_job "${claimed}" || log "job handler error for ${claimed}"
+        rm -f "${claimed}"
+      fi
+    done
+    sleep "${POLL_SECONDS}"
+  done
+}
+
+main "$@"

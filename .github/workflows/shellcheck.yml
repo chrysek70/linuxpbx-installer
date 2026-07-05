@@ -1,0 +1,33 @@
+name: shellcheck
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install shellcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+      - name: Lint shell scripts
+        run: |
+          # Scripts have no .sh extension too — lint by shebang.
+          files=$(grep -rlE '^#!.*(bash|sh)' \
+            install install-*.sh lib/*.sh upgrade.sh backup.sh restore.sh \
+            healthcheck.sh uninstall.sh linuxpbx-ctl agent/linuxpbxd 2>/dev/null | sort -u)
+          echo "Linting: $files"
+          shellcheck -x -S warning $files
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate docker-compose.yml
+        working-directory: docker
+        run: |
+          cp .env.example .env
+          # Fill the required secrets so `config` can interpolate.
+          sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci-test/' .env
+          sed -i 's/^FREESWITCH_ESL_PASSWORD=.*/FREESWITCH_ESL_PASSWORD=ci-test/' .env
+          docker compose config >/dev/null

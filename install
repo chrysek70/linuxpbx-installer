@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+#
+#  LinuxPBX installer — the single front door for every deployment method.
+#  Served at https://linuxpbx.com/install:
+#
+#      curl -fsSL https://linuxpbx.com/install | sudo bash
+#
+#  Prefer to read before you pipe? That is encouraged:
+#
+#      wget https://linuxpbx.com/install.sh
+#      less install.sh        # all real logic lives in versioned packages
+#      sudo bash install.sh
+#
+#  Five minutes later: a URL, an admin login, a working PBX.
+#
+set -euo pipefail
+
+# Resolve our own directory whether run from a checkout or a piped download.
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+if [[ ! -f "${SELF_DIR}/lib/common.sh" ]]; then
+  # Piped to bash: bootstrap the framework into a temp dir from the release CDN.
+  SELF_DIR="$(mktemp -d)"
+  BASE_URL="${LINUXPBX_INSTALLER_URL:-https://linuxpbx.com/installer}"
+  for f in lib/common.sh lib/detect.sh lib/preflight.sh \
+           install-native.sh install-docker.sh restore.sh; do
+    mkdir -p "${SELF_DIR}/$(dirname "$f")"
+    curl -fsSL "${BASE_URL}/${f}" -o "${SELF_DIR}/${f}" \
+      || { echo "Could not download ${f} from ${BASE_URL}" >&2; exit 1; }
+  done
+fi
+
+# shellcheck source=lib/common.sh
+. "${SELF_DIR}/lib/common.sh"
+# shellcheck source=lib/detect.sh
+. "${SELF_DIR}/lib/detect.sh"
+# shellcheck source=lib/preflight.sh
+. "${SELF_DIR}/lib/preflight.sh"
+
+# --- flags -------------------------------------------------------------------
+METHOD=""
+RESTORE_FILE=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --native)  METHOD="native" ;;
+    --docker)  METHOD="docker" ;;
+    --restore) METHOD="restore"; RESTORE_FILE="${2:-}"; shift ;;
+    --unattended|-y) export NONINTERACTIVE=1 ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: install [--native|--docker|--restore <file>] [--unattended]
+
+  --native            Native Linux install (recommended).
+  --docker            Docker Compose install.
+  --restore <file>    Rebuild a PBX from a backup archive.
+  --unattended, -y    No prompts; take defaults / env values.
+
+Automation env: ADMIN_EMAIL, ADMIN_PASSWORD, LICENSE_KEY, PBX_HOSTNAME.
+USAGE
+      exit 0 ;;
+    *) warn "Ignoring unknown option: $1" ;;
+  esac
+  shift
+done
+
+printf '%s\n' "${C_GREEN}${C_BOLD}"
+cat <<'BANNER'
+  _     _                  ____  ____  __  __
+ | |   (_)_ __  _   ___  _|  _ \| __ )\ \/ /
+ | |   | | '_ \| | | \ \/ / |_) |  _ \ \  /
+ | |___| | | | | |_| |>  <|  __/| |_) |/  \
+ |_____|_|_| |_|\__,_/_/\_\_|   |____//_/\_\
+BANNER
+printf '%s\n' "  Self-hosted phone system installer v${INSTALLER_VERSION}${C_RESET}"
+echo
+
+require_root "$@"
+
+info "Inspecting this machine…"
+detect_all
+detect_summary
+echo
+
+# Idempotency: an existing install never gets a destructive reinstall (§3).
+if [[ "${DETECT_EXISTING}" != "no" ]]; then
+  warn "LinuxPBX is already installed here (${DETECT_EXISTING})."
+  echo "  1) Upgrade to the latest release"
+  echo "  2) Repair / re-run configuration"
+  echo "  3) Restore from a backup"
+  echo "  q) Quit"
+  case "$(ask 'Choose' 'q')" in
+    1) exec "${SELF_DIR}/upgrade.sh" ;;
+    2) METHOD="${DETECT_EXISTING}" ;;   # fall through and reconfigure
+    3) METHOD="restore" ;;
+    *) die "Nothing to do." ;;
+  esac
+fi
+
+# Method selection.
+if [[ -z "${METHOD}" ]]; then
+  echo "How would you like to install LinuxPBX?"
+  echo "  1) Native Linux install   ${C_DIM}(recommended)${C_RESET}"
+  echo "  2) Docker Compose"
+  echo "  3) Restore from a backup"
+  case "$(ask 'Choose' '1')" in
+    1) METHOD="native" ;;
+    2) METHOD="docker" ;;
+    3) METHOD="restore" ;;
+    *) die "Invalid choice." ;;
+  esac
+fi
+
+case "${METHOD}" in
+  native)
+    preflight native
+    exec "${SELF_DIR}/install-native.sh"
+    ;;
+  docker)
+    preflight docker
+    [[ "${DETECT_DOCKER}" == "yes" && "${DETECT_COMPOSE}" == "yes" ]] \
+      || die "Docker Engine + Compose v2 are required for this method. Install them, or choose the native method."
+    exec "${SELF_DIR}/install-docker.sh"
+    ;;
+  restore)
+    [[ -n "${RESTORE_FILE}" ]] || RESTORE_FILE="$(ask 'Path to backup archive' '')"
+    [[ -n "${RESTORE_FILE}" ]] || die "No backup file given."
+    exec "${SELF_DIR}/restore.sh" "${RESTORE_FILE}"
+    ;;
+  *)
+    die "Unknown method: ${METHOD}"
+    ;;
+esac

@@ -1,0 +1,18 @@
+# The LinuxPBX telephony engine. (FreeSWITCH under the hood; never surfaced
+# as such in product output.) Managed as a unit so the app/agent can probe
+# and, when a release requires it, restart it.
+[Unit]
+Description=LinuxPBX telephony engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+ExecStart=/usr/bin/linuxpbx-engine start
+ExecStop=/usr/bin/linuxpbx-engine stop
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=100000
+
+[Install]
+WantedBy=multi-user.target
